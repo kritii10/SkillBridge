@@ -1,0 +1,14 @@
+{
+  "target_role": "Backend Developer",
+  "resume_text": "Python, REST APIs, Git and basic Docker experience.",
+  "jobs": [
+    {"title": "Backend Engineer A", "description": "Python, FastAPI, Docker, Redis, PostgreSQL and REST API experience."},
+    {"title": "Backend Engineer B", "description": "Python, Docker, Redis caching, CI/CD and AWS skills."},
+    {"title": "Backend Engineer C", "description": "FastAPI, Redis, PostgreSQL, RESTful API and Docker."}
+  ],
+  "repos": [{"name": "task-api", "readme": "Built a REST API in Python", "files": ["main.py", "requirements.txt"]}],
+  "existing_tasks": [
+    {"title": "Learn Redis basics", "skill": "Redis", "status": "Done", "notion_page_id": "example-done-id"},
+    {"title": "Try Redis caching", "skill": "Redis", "status": "In progress", "notion_page_id": "example-inprogress-id"}
+  ]
+}
