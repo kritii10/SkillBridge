@@ -11,7 +11,7 @@ class GeminiConfigurationError(ValueError):
     pass
 
 
-def build_gemini_llm() -> GeminiCompletion:
+def gemini_settings() -> tuple[str, str]:
     load_dotenv(Path(__file__).resolve().with_name(".env"))
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key in {"YOUR_API_KEY", "your_actual_gemini_api_key"}:
@@ -21,6 +21,11 @@ def build_gemini_llm() -> GeminiCompletion:
     if not model:
         raise GeminiConfigurationError("Set GEMINI_MODEL to a model enabled for your Gemini API project.")
 
+    return api_key, model
+
+
+def build_gemini_llm() -> GeminiCompletion:
+    api_key, model = gemini_settings()
     return GeminiCompletion(
         model=model,
         api_key=api_key,

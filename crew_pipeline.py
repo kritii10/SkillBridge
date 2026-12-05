@@ -19,9 +19,11 @@ def run_analysis(payload: dict) -> dict:
     market_task = Task(
         description=(
             f"Target role: {payload['target_role']}\n"
+            f"Job data source: {payload.get('job_source', 'sample')}\n"
             f"Job descriptions: {jobs}\n"
             "Extract up to 8 technical skills. Return names and counts of descriptions "
-            "that explicitly require each skill. Do not invent counts."
+            "that explicitly require each skill. Do not invent counts or interpret sample jobs "
+            "as live demand. If there are no usable descriptions, report no market evidence."
         ),
         expected_output="A concise skill/count ranking grounded in the job descriptions.",
         agent=market,
@@ -51,8 +53,12 @@ def run_analysis(payload: dict) -> dict:
     )
     plan_task = Task(
         description=(
-            "Choose ONE high-demand skill that the audit did not classify as Demonstrated "
-            "and design a 4–6 hour micro-project. Return ONLY valid JSON (no markdown fences) with keys "
+            "Design a 4–6 hour micro-project for ONE high-demand skill. If no market evidence "
+            "is available, choose a skill relevant to the target role and explain that basis. Prioritize a skill "
+            "the audit did not classify as Demonstrated. If every audited skill is Demonstrated, "
+            "choose an advanced extension of one demonstrated skill and state in the reason "
+            "that it builds on existing evidence. Never describe a Demonstrated skill as missing. "
+            "Return ONLY valid JSON (no markdown fences) with keys "
             "skill (string), project (string), reason (string), and tasks (array of "
             "exactly five objects with title and description strings). "
             "Base the plan on prior task outputs."

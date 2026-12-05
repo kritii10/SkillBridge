@@ -3,6 +3,7 @@ import copy
 import json
 import tempfile
 import unittest
+from datetime import date
 from itertools import chain, repeat
 from pathlib import Path
 from unittest.mock import patch
@@ -79,7 +80,7 @@ class AnalysisTests(unittest.TestCase):
         self.transport = self.enterContext(patch.object(httpx.HTTPTransport, "handle_request"))
         history = Path(self.enterContext(tempfile.TemporaryDirectory())) / "history.json"
         self.save_week = self.enterContext(
-            patch("main.save_week", side_effect=lambda _, role, counts: save_week(history, role, counts))
+            patch("main.save_week", side_effect=lambda _, role, counts, **kwargs: save_week(history, role, counts, **kwargs))
         )
 
     def mock_responses(self, *responses):
@@ -141,6 +142,22 @@ class AnalysisTests(unittest.TestCase):
         self.assertNotIn("catalog-api", requests[0].content.decode())
         self.assertIn(audit, requests[2].content.decode())
 
+    def test_planner_prompt_allows_extension_when_all_skills_are_demonstrated(self):
+        audit = "All audited skills are Demonstrated. Redis is used in catalog-api/cache.py."
+        extension_plan = {
+            **PLAN,
+            "project": "Extend Redis caching with request coalescing",
+            "reason": "Builds on the Redis cache implemented in catalog-api/cache.py.",
+        }
+        self.mock_responses(gemini_text(MARKET), gemini_text(audit), gemini_text(json.dumps(extension_plan)))
+        response = self.client.post("/analyze-gap", json=sample_request)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["plan"], extension_plan)
+        planner_prompt = self.transport.call_args_list[2].args[0].content.decode()
+        self.assertIn(audit, planner_prompt)
+        self.assertIn("If every audited skill is Demonstrated", planner_prompt)
+        self.assertIn("Never describe a Demonstrated skill as missing", planner_prompt)
+
     def test_portfolio_is_optional_and_accepts_five_repos(self):
         without_repos = {key: value for key, value in sample_request.items() if key != "repos"}
         self.assertEqual(AnalysisRequest.model_validate(without_repos).repos, [])
@@ -178,6 +195,77 @@ class AnalysisTests(unittest.TestCase):
         response = self.client.post("/analyze-gap", json=sample_request)
         self.assertEqual(response.status_code, 504, response.text)
         self.transport.assert_called_once()
+        self.save_week.assert_not_called()
+
+    def test_gemini_connection_failure_returns_503(self):
+        self.transport.side_effect = httpx.ConnectError("Mock network failure")
+        response = self.client.post("/analyze-gap", json=sample_request)
+        self.assertEqual(response.status_code, 503, response.text)
+        self.save_week.assert_not_called()
+
+    def test_role_scoped_jobs_and_tasks_across_repeated_requests(self):
+        backend_job = {
+            "title": "Backend Engineer", "description": "FastAPI and Python", "target_role": "Backend Developer",
+            "company": "Example", "url": "https://example.com/backend", "published_date": "2026-12-04",
+        }
+        ai_job = {"title": "AI Engineer", "description": "RAG and PyTorch", "target_role": "AI Engineer"}
+        payload = {
+            **sample_request,
+            "target_role": "SDE-1",
+            "job_source": "live",
+            "jobs": [backend_job, {**backend_job, "url": "https://example.com/backend?utm_source=feed"}, ai_job],
+            "existing_tasks": [],
+        }
+        with patch("main.run_analysis", return_value=PLAN) as analyze, patch(
+            "main.week_start", return_value=date(2026, 12, 6)
+        ):
+            first = self.client.post("/analyze-gap", json=payload)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.headers["X-SkillBridge-Week-Start"], "2026-12-06")
+            self.assertEqual(first.headers["X-SkillBridge-Job-Source"], "live")
+            submitted = analyze.call_args.args[0]["jobs"]
+            self.assertEqual(len(submitted), 1)
+            self.assertEqual({key: submitted[0][key] for key in backend_job}, backend_job)
+            tasks = [{**task, "notion_page_id": str(index)} for index, task in enumerate(
+                first.json()["task_updates"]["to_create"]
+            )]
+            self.assertEqual(len(tasks), 5)
+            tasks[0]["status"] = "Done"
+            retry = self.client.post("/analyze-gap", json={**payload, "existing_tasks": tasks})
+            self.assertEqual(retry.status_code, 200, retry.text)
+            self.assertEqual(retry.json()["trends"], first.json()["trends"])
+            self.assertEqual(retry.json()["task_updates"]["to_create"], [])
+            self.assertEqual(len(retry.json()["task_updates"]["to_update"]), 4)
+            ai = self.client.post("/analyze-gap", json={**payload, "target_role": "AI Engineer", "existing_tasks": tasks})
+            self.assertEqual(ai.status_code, 200, ai.text)
+            self.assertEqual([job["title"] for job in analyze.call_args.args[0]["jobs"]], ["AI Engineer"])
+            self.assertEqual({trend["skill"] for trend in ai.json()["trends"]}, {"rag", "pytorch"})
+            self.assertEqual(ai.json()["task_updates"]["to_update"], [])
+            self.assertEqual(len(ai.json()["task_updates"]["to_create"]), 5)
+        self.transport.assert_not_called()
+
+    def test_blank_jobs_and_empty_repositories_do_not_write_trends(self):
+        self.mock_responses(gemini_text("No market evidence."), gemini_text("No portfolio evidence."), gemini_text(json.dumps(PLAN)))
+        payload = {**sample_request, "jobs": [{"title": "Empty listing", "description": "  "}], "repos": []}
+        response = self.client.post("/analyze-gap", json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["trends"], [])
+        market_prompt = self.transport.call_args_list[0].args[0].content.decode()
+        self.assertIn("Job descriptions: []", market_prompt)
+        self.save_week.assert_not_called()
+
+    def test_invalid_job_metadata_or_role_returns_422_before_gemini(self):
+        valid_job = {"title": "Backend Engineer", "description": "FastAPI"}
+        for changes in (
+            {"target_role": "  "},
+            {"job_source": "unknown"},
+            {"jobs": [{**valid_job, "url": "not a url"}]},
+            {"jobs": [{**valid_job, "published_date": "yesterday"}]},
+        ):
+            with self.subTest(changes=changes):
+                response = self.client.post("/analyze-gap", json={**sample_request, **changes})
+                self.assertEqual(response.status_code, 422, response.text)
+        self.transport.assert_not_called()
         self.save_week.assert_not_called()
 
     def test_missing_configuration(self):

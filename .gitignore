@@ -3,3 +3,4 @@
 __pycache__/
 *.pyc
 data/trend_history.json
+data/trend_history.json.lock
