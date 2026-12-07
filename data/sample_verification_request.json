@@ -1,37 +1,35 @@
 {
-  "task_id": "ci-task-01",
-  "task_title": "Set up CI for the API",
-  "task_description": "Add a workflow that runs the API unit tests on push or pull request.",
-  "skill": "CI/CD",
-  "repository": "octo-demo/task-api",
+  "task_id": "routewise-rate-limit-demo",
+  "task_title": "Add a route request limiter",
+  "task_description": "Return HTTP 429 when a client exceeds its route request limit.",
+  "skill": "API rate limiting",
+  "repository": "octo-demo/RouteWise",
   "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "comparison": {
-    "repository": "octo-demo/task-api",
+    "repository": "octo-demo/RouteWise",
     "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "merge_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "status": "ahead",
     "ahead_by": 2,
-    "workflow_files_complete": true
+    "files_complete": true
   },
-  "acceptance_criteria": ["Run the API unit tests on push or pull request."],
+  "acceptance_criteria": [
+    "Return HTTP 429 for requests blocked by the rate limiter.",
+    "Add a test that asserts blocked requests return 429."
+  ],
   "changed_files": [
     {
-      "filename": ".github/workflows/ci.yml",
+      "filename": "api/routes.py",
+      "status": "modified",
+      "content": "def create_route(request, limiter):\n    if not limiter.allow(request.client_id):\n        return {\"error\": \"Too many requests\"}, 429\n    return {\"status\": \"accepted\"}, 202\n"
+    },
+    {
+      "filename": "tests/test_routes.py",
       "status": "added",
-      "content": "name: CI\non: [push, pull_request]\njobs:\n  tests:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: python -m unittest discover\n"
+      "content": "def test_blocked_request_returns_429(blocked_client):\n    response = blocked_client.post(\"/routes\", json={})\n    assert response.status_code == 429\n"
     }
   ],
-  "workflow_runs": [
-    {
-      "id": 42,
-      "repository": "octo-demo/task-api",
-      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "path": ".github/workflows/ci.yml@main",
-      "event": "push",
-      "status": "completed",
-      "conclusion": "success"
-    }
-  ]
+  "workflow_runs": []
 }

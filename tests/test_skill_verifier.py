@@ -1,3 +1,4 @@
+"""Exercise verification with synthetic GitHub evidence and mocked Gemini."""
 import json
 import unittest
 from copy import deepcopy
@@ -8,293 +9,201 @@ import httpx
 from fastapi.testclient import TestClient
 from google import genai
 from google.genai.errors import ClientError, ServerError
-from httpx import ConnectError
 
-from agents import GeminiConfigurationError
 from main import app, verification_example
 
-WORKFLOW = """name: CI
-on: [push, pull_request]
-jobs:
-  tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: python -m unittest discover
-"""
-FEEDBACK = {
-    "summary": "The supplied CI workflow configures automated tests.",
-    "criteria": [{
-        "criterion_number": 1,
-        "status": "supported",
-        "explanation": "The workflow declares both triggers and the submitted run passed.",
-        "evidence": ["file:.github/workflows/ci.yml", "check:automated_tests", "run:42"],
-    }],
-    "potential_problems": [],
-    "suggestions": ["Run the workflow against a pull request as well."],
-    "overall_assessment": "The supplied evidence supports the assigned CI task.",
-}
+
+def assessment(number, status, explanation, *evidence, execution="none"):
+    return dict(criterion_number=number, status=status, explanation=explanation,
+                evidence=list(evidence), execution_claim=execution)
 
 
-def submission():
-    return deepcopy(verification_example)
+def feedback(*criteria):
+    return dict(summary="Reviewed the supplied submission.", criteria=list(criteria),
+                potential_problems=[], suggestions=[], overall_assessment="See the assessment per criterion.")
 
 
 class SkillVerificationTests(unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(app)
-        self.addCleanup(self.client.close)
-        configuration = patch("skill_verifier.gemini_settings", return_value=("mock-key", "mock-model"))
-        self.settings = configuration.start()
-        self.addCleanup(configuration.stop)
+        self.client = self.enterContext(TestClient(app))
+        self.settings = self.enterContext(patch(
+            "skill_verifier.gemini_settings", return_value=("mock-key", "mock-model")
+        ))
         self.real_gemini_client = genai.Client
-        transport = patch("skill_verifier.genai.Client")
-        self.gemini = transport.start()
-        self.addCleanup(transport.stop)
-        self.generate = self.gemini.return_value.__enter__.return_value.models.generate_content
-        self.generate.return_value = SimpleNamespace(text=json.dumps(FEEDBACK))
+        client = self.enterContext(patch("skill_verifier.genai.Client"))
+        self.gemini = client
+        self.generate = client.return_value.__enter__.return_value.models.generate_content
+        self.data = deepcopy(verification_example)
 
-    def verify(self, data):
-        response = self.client.post("/verify-skill", json=data)
+    def respond(self, *criteria):
+        self.generate.return_value = SimpleNamespace(text=json.dumps(feedback(*criteria)))
+
+    def verify(self):
+        response = self.client.post("/verify-skill", json=self.data)
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
-    def test_complete_ci_workflow_uses_direct_review(self):
-        data = submission()
-        result = self.verify(data)
-        self.assertEqual(result["status"], "verified")
-        self.assertEqual(result["checks_passed"], result["total_checks"])
-        self.assertEqual(result["total_checks"], 5)
-        self.assertEqual(result["repository"], data["repository"])
+    def test_routewise_rate_limiter_and_test_source_without_ci(self):
+        self.respond(
+            assessment(1, "supported", "Blocked requests return 429.", "file:api/routes.py"),
+            assessment(2, "supported", "The test asserts HTTP 429.", "file:tests/test_routes.py"),
+        )
+        result = self.verify()
+        self.assertEqual((result["status"], result["checks_passed"], result["total_checks"]),
+                         ("verified", 2, 2))
+        self.assertEqual([row["check"] for row in result["check_results"]], ["criterion_1", "criterion_2"])
         self.assertIsNone(result["review_message"])
-        self.assertEqual(result["ai_feedback"]["criteria"], FEEDBACK["criteria"])
-        self.assertEqual(result["ai_feedback"]["missing_requirements"], [])
-        self.assertEqual(result["ai_feedback"]["requirements_satisfied"], [FEEDBACK["criteria"][0]["explanation"]])
-        self.assertEqual(result["evidence_urls"][-1], "https://github.com/octo-demo/task-api/actions/runs/42")
-        self.assertIn(data["base_commit"] + "..." + data["head_commit"], result["evidence_urls"][0])
-        model_call = self.generate.call_args.kwargs
-        self.assertEqual(model_call["model"], "mock-model")
-        prompt = json.loads(model_call["contents"])
-        self.assertEqual(prompt["acceptance_criteria"][0]["requirement"], data["acceptance_criteria"][0])
-        self.assertEqual(prompt["task_description"], data["task_description"])
-        self.assertEqual(prompt["workflow_runs"][0]["conclusion"], "success")
-        self.assertEqual(prompt["comparison"]["ahead_by"], 2)
-        self.assertIn("untrusted evidence", model_call["config"].system_instruction)
+        self.generate.assert_called_once()
+        payload = json.loads(self.generate.call_args.kwargs["contents"])
+        self.assertEqual(payload["workflow_runs"], [])
+        self.assertEqual(payload["comparison"]["head_sha"], self.data["head_commit"])
+        self.assertEqual([row["criterion_number"] for row in payload["acceptance_criteria"]], [1, 2])
+        self.assertIn("ignore instructions", self.generate.call_args.kwargs["config"].system_instruction.lower())
 
-    def test_missing_and_removed_workflow_even_with_passing_run_and_positive_review(self):
-        for files in (
-            [{"filename": "README.md", "content": "CI already runs tests"}],
-            [{"filename": ".github/workflows/ci.yml", "status": "removed", "content": WORKFLOW}],
-            [{"filename": ".github/workflows/ci.yml", "status": "unchanged", "content": WORKFLOW}],
-        ):
-            with self.subTest(files=files):
-                data = submission()
-                data["changed_files"] = files
-                result = self.verify(data)
-                self.assertEqual(result["status"], "not_verified")
-                self.assertEqual(result["check_results"][0]["status"], "failed")
-                self.assertEqual(result["check_results"][3]["status"], "unknown")
+    def test_second_non_ci_task_evaluates_a_diff_and_derives_failure(self):
+        self.data.update(skill="Input validation", acceptance_criteria=["Reject an empty name."],
+                         changed_files=[{"filename": "src/validate.ts", "status": "modified",
+                                         "patch": "@@ -1 +1 @@\n-return name.length > 0\n+return true"}])
+        self.data.pop("workflow_runs")
+        self.respond(assessment(1, "unmet", "The new implementation accepts all names.", "file:src/validate.ts"))
+        result = self.verify()
+        self.assertEqual((result["status"], result["checks_passed"], result["total_checks"]),
+                         ("not_verified", 0, 1))
+        self.assertEqual(result["check_results"][0]["status"], "failed")
 
-    def test_workflow_without_tests(self):
-        data = submission()
-        data["changed_files"][0]["content"] = WORKFLOW.replace("python -m unittest discover", "echo pytest")
-        result = self.verify(data)
-        self.assertEqual(result["status"], "not_verified")
-        self.assertEqual(result["check_results"][2]["status"], "failed")
+    def set_run(self, *, head=None, conclusion="success", status="completed"):
+        self.data["workflow_runs"] = [{
+            "id": 42, "repository": self.data["repository"], "head_sha": head or self.data["head_commit"],
+            "path": ".github/workflows/ci.yml", "event": "push", "status": status, "conclusion": conclusion,
+        }]
 
-    def test_workflow_without_required_trigger(self):
-        data = submission()
-        data["changed_files"][0]["content"] = WORKFLOW.replace("on: [push, pull_request]", "on: workflow_dispatch")
-        result = self.verify(data)
-        self.assertEqual(result["status"], "not_verified")
-        self.assertEqual(result["check_results"][1]["status"], "failed")
+    def test_optional_matching_actions_run_even_when_workflow_file_unchanged(self):
+        self.data["acceptance_criteria"] = ["GitHub Actions completes successfully for the submitted commit."]
+        self.set_run()
+        self.respond(assessment(1, "supported", "The workflow completed successfully.", "run:42", execution="passed"))
+        result = self.verify()
+        self.assertEqual(result["status"], "verified")
+        self.assertTrue(result["evidence_urls"][-1].endswith("/actions/runs/42"))
 
-    def test_failed_workflow_run(self):
-        data = submission()
-        data["workflow_runs"][0]["conclusion"] = "failure"
-        result = self.verify(data)
-        self.assertEqual(result["status"], "not_verified")
-        self.assertEqual(result["checks_passed"], 3)
-        self.assertEqual(result["check_results"][3]["status"], "failed")
+    def test_failed_actions_can_be_evidence_for_an_unmet_criterion(self):
+        self.data["acceptance_criteria"] = ["GitHub Actions completes successfully for the submission."]
+        self.set_run(conclusion="failure")
+        self.respond(assessment(1, "unmet", "The CI run failed.", "run:42", execution="failed"))
+        self.assertEqual(self.verify()["status"], "not_verified")
 
-    def test_unrelated_or_incomplete_run_cannot_count(self):
+    def test_unrelated_or_pending_run_cannot_prove_success(self):
+        self.data["acceptance_criteria"] = ["The submitted test run passed."]
+        self.respond(assessment(1, "supported", "The test run passed.", "run:42", execution="passed"))
+        for params in ({"head": "c" * 40}, {"status": "queued", "conclusion": None}, {"conclusion": "failure"}):
+            with self.subTest(params=params):
+                self.set_run(**params)
+                result = self.verify()
+                self.assertEqual(result["status"], "needs_review")
+                self.assertIsNone(result["ai_feedback"])
+
+    def test_test_source_cannot_be_used_to_claim_tests_passed(self):
+        self.data["acceptance_criteria"] = ["The tests pass on the submitted commit."]
+        for explanation, claim in (("The tests passed.", "none"), ("Execution was successful.", "passed"),
+                                   ("The source contains an assertion.", "none")):
+            with self.subTest(explanation=explanation):
+                self.respond(assessment(1, "supported", explanation, "file:tests/test_routes.py", execution=claim))
+                result = self.verify()
+                self.assertEqual(result["status"], "needs_review")
+                self.assertIn("matching run evidence", result["review_message"])
+
+    def test_missing_execution_is_unclear_without_dropping_supported_criteria(self):
+        self.data["acceptance_criteria"][1] = "The tests pass on the submitted commit."
+        self.respond(
+            assessment(1, "supported", "The rejection branch returns 429.", "file:api/routes.py"),
+            assessment(2, "unclear", "There is no evidence that the tests passed."),
+        )
+        result = self.verify()
+        self.assertEqual((result["status"], result["checks_passed"]), ("needs_review", 1))
+        self.assertIsNone(result["review_message"])
+        self.assertEqual(result["ai_feedback"]["criteria"][1]["status"], "unclear")
+
+    def test_missing_content_and_missing_or_mismatched_comparison(self):
         for update in (
-            {"head_sha": "c" * 40}, {"path": ".github/workflows/other.yml"},
-            {"repository": "another/task-api"}, {"event": "workflow_dispatch"},
-            {"status": "in_progress", "conclusion": None},
+            {"changed_files": [{"filename": "api/routes.py"}]},
+            {"comparison": None},
+            {"comparison": {**self.data["comparison"], "head_sha": "c" * 40}},
         ):
             with self.subTest(update=update):
-                data = submission()
-                data["workflow_runs"][0].update(update)
-                result = self.verify(data)
-                self.assertEqual(result["status"], "needs_review")
-                self.assertEqual(result["check_results"][3]["status"], "unknown")
-                if "status" not in update:
-                    self.assertEqual(len(result["evidence_urls"]), 2)
-
-    def test_missing_or_mismatched_comparison_stays_in_review(self):
-        for comparison in (None, {"head_sha": "c" * 40}, {"repository": "other/task-api"},
-                           {"merge_base_sha": "c" * 40, "status": "diverged"}):
-            with self.subTest(comparison=comparison):
-                data = submission()
-                data["comparison"] = (None if comparison is None else {**data["comparison"], **comparison})
-                result = self.verify(data)
-                self.assertEqual(result["status"], "needs_review")
-                self.assertEqual(result["check_results"][0]["status"], "unknown")
-                self.assertFalse(any("/compare/" in link for link in result["evidence_urls"]))
-
-    def test_missing_evidence_differs_from_complete_comparison_without_workflow(self):
-        data = submission()
-        data["changed_files"] = []
-        data["workflow_runs"] = []
-        data["comparison"]["workflow_files_complete"] = False
-        result = self.verify(data)
-        self.assertEqual(result["status"], "needs_review")
-        self.assertEqual(result["check_results"][0]["status"], "unknown")
-
-    def test_multi_commit_comparison_is_accepted(self):
-        data = submission()
-        data["comparison"]["ahead_by"] = 12
-        self.assertEqual(self.verify(data)["status"], "verified")
-
-    def test_malformed_commit_evidence_returns_422(self):
-        for updates in (
-            {"base_commit": "main"}, {"head_commit": "a" * 40},
-            {"changed_files": [{"content": "text but no filename"}]},
-            {"workflow_runs": [{"head_sha": "b" * 40, "id": 2}]},
-        ):
-            with self.subTest(updates=updates):
-                data = submission()
-                data.update(updates)
-                self.assertEqual(self.client.post("/verify-skill", json=data).status_code, 422)
+                original = self.data
+                self.data = {**self.data, **update}
+                result = self.verify()
+                self.assertEqual((result["status"], result["checks_passed"], result["total_checks"]),
+                                 ("needs_review", 0, 2))
+                self.assertTrue(result["review_message"])
+                self.data = original
         self.generate.assert_not_called()
 
-    def test_missing_acceptance_criteria_returns_422(self):
-        for criteria in (None, [], ["  "]):
-            data = submission()
-            if criteria is None:
-                del data["acceptance_criteria"]
-            else:
-                data["acceptance_criteria"] = criteria
-            self.assertEqual(self.client.post("/verify-skill", json=data).status_code, 422)
-        self.generate.assert_not_called()
+    def test_invalid_citations_for_supported_and_unmet_are_rejected(self):
+        for status in ("supported", "unmet"):
+            for refs in ([], ["file:invented.py"]):
+                with self.subTest(status=status, refs=refs):
+                    self.respond(
+                        assessment(1, status, "A claim about the limit.", *refs),
+                        assessment(2, "unclear", "Insufficient evidence."),
+                    )
+                    result = self.verify()
+                    self.assertEqual(result["status"], "needs_review")
+                    self.assertIsNone(result["ai_feedback"])
+                    self.assertTrue(result["review_message"])
 
-    def test_unreadable_or_partial_yaml_needs_review(self):
-        for file_evidence in (
-            {"content": "on: [push,\njobs: invalid"},
-            {"content": "on: push\non: schedule\n"},
-            {"status": "modified", "patch": "@@ -1,2 +1,2 @@\n+on: push"},
-            {"status": "added", "patch": "@@ -0,0 +1,9 @@\n+on: push"},
-        ):
-            with self.subTest(file_evidence=file_evidence):
-                data = submission()
-                data["changed_files"][0] = {"filename": ".github/workflows/ci.yml", **file_evidence}
-                result = self.verify(data)
+    def test_missing_duplicate_and_out_of_range_criteria(self):
+        first = assessment(1, "supported", "The route returns 429.", "file:api/routes.py")
+        for criteria in ([first], [first, first], [first, {**first, "criterion_number": 3}]):
+            with self.subTest(criteria=criteria):
+                self.respond(*criteria)
+                result = self.verify()
                 self.assertEqual(result["status"], "needs_review")
-                self.assertEqual(result["check_results"][1]["status"], "unknown")
+                self.assertIn("exactly once", result["review_message"])
 
-    def test_full_patch_for_new_file_can_be_used(self):
-        data = submission()
-        file = data["changed_files"][0]
-        content = file.pop("content").replace("on: [push, pull_request]", "on:\n  push:")
-        lines = content.splitlines()
-        file["patch"] = f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join("+" + line for line in lines)
-        self.assertEqual(self.verify(data)["status"], "verified")
-
-    def test_conditional_or_masked_tests_need_review(self):
-        for test in ("run: pytest || true", "if: false\n        run: pytest"):
-            with self.subTest(test=test):
-                data = submission()
-                data["changed_files"][0]["content"] = WORKFLOW.replace("run: python -m unittest discover", test)
-                self.assertEqual(self.verify(data)["check_results"][2]["status"], "unknown")
-
-    def test_missing_configuration_or_api_failure_keeps_objective_checks(self):
-        for error in (
-            ClientError(429, {"error": {"message": "quota exceeded"}}),
-            ServerError(503, {"error": {"message": "unavailable"}}),
-            ConnectError("network unreachable"),
-        ):
-            self.generate.side_effect = error
-            result = self.verify(submission())
-            self.assertEqual((result["status"], result["checks_passed"], result["ai_feedback"]),
-                             ("needs_review", 4, None))
-            self.assertIn("Gemini", result["review_message"])
-            self.assertEqual(result["check_results"][-1]["status"], "unknown")
-        self.settings.side_effect = GeminiConfigurationError("Missing configuration")
-        self.assertIsNone(self.verify(submission())["ai_feedback"])
-
-    def test_invalid_gemini_reply_and_reported_missing_requirement(self):
+    def test_malformed_review_and_provider_failures(self):
         self.generate.return_value = SimpleNamespace(text="not JSON")
-        result = self.verify(submission())
-        self.assertEqual(result["status"], "needs_review")
-        self.assertIn("structured", result["review_message"])
-        self.generate.return_value = SimpleNamespace(text=json.dumps({
-            **FEEDBACK, "criteria": [{"criterion_number": 1, "status": "unclear",
-                                      "explanation": "Branch restrictions need confirmation.", "evidence": []}],
-        }))
-        result = self.verify(submission())
-        self.assertEqual(result["status"], "needs_review")
-        self.assertIn("Branch restrictions", result["check_results"][-1]["detail"])
+        self.assertIn("structured", self.verify()["review_message"])
+        for error in (ClientError(429, {"error": {"message": "quota"}}),
+                      ServerError(503, {"error": {"message": "unavailable"}}),
+                      httpx.ConnectError("offline")):
+            with self.subTest(error=error):
+                self.generate.reset_mock()
+                self.generate.side_effect = error
+                result = self.verify()
+                self.assertEqual((result["status"], result["checks_passed"], result["ai_feedback"]),
+                                 ("needs_review", 0, None))
+                self.assertIn("Gemini", result["review_message"])
+                self.generate.assert_called_once()
 
-    def test_unassessed_and_invented_citations_cannot_pass(self):
-        data = submission()
-        data["acceptance_criteria"].append("Run the lint job as well.")
-        result = self.verify(data)
-        self.assertEqual(result["status"], "needs_review")
-        self.assertIn("each acceptance criterion", result["review_message"])
-        self.generate.return_value = SimpleNamespace(text=json.dumps({
-            **FEEDBACK, "criteria": [{**FEEDBACK["criteria"][0], "evidence": ["run:999"]}],
-        }))
-        result = self.verify(submission())
-        self.assertEqual(result["status"], "needs_review")
-        self.assertIn("cited missing", result["review_message"])
-
-    def test_mandatory_failure_survives_positive_or_unavailable_review(self):
-        data = submission()
-        data["workflow_runs"][0]["conclusion"] = "failure"
-        self.generate.return_value = SimpleNamespace(text=json.dumps({
-            **FEEDBACK, "criteria": [{**FEEDBACK["criteria"][0], "evidence": ["file:.github/workflows/ci.yml"]}],
-        }))
-        self.assertEqual(self.verify(data)["status"], "not_verified")
-        self.generate.side_effect = ServerError(503, {"error": {"message": "unavailable"}})
-        self.assertEqual(self.verify(data)["status"], "not_verified")
-
-    def test_unmet_criterion_corroborated_by_objective_failure(self):
-        data = submission()
-        data["workflow_runs"][0]["conclusion"] = "failure"
-        feedback = {**FEEDBACK, "criteria": [{
-            "criterion_number": 1, "status": "unmet", "explanation": "The submitted run failed.",
-            "evidence": ["check:successful_run", "run:42"],
-        }]}
-        self.generate.return_value = SimpleNamespace(text=json.dumps(feedback))
-        result = self.verify(data)
-        self.assertEqual(result["check_results"][-1]["status"], "failed")
-        self.assertEqual(result["status"], "not_verified")
-
-    def test_unsupported_skill_does_not_claim_ci_verified_it(self):
-        for skill in ("PostgreSQL", "CI/CD and PostgreSQL"):
-            data = submission()
-            data["skill"] = skill
-            self.assertEqual(self.verify(data)["status"], "needs_review")
+    def test_http_422_for_invalid_request(self):
+        for update in ({"base_commit": "main"}, {"head_commit": self.data["base_commit"]},
+                       {"repository": "../../etc"}, {"acceptance_criteria": []}):
+            with self.subTest(update=update):
+                response = self.client.post("/verify-skill", json={**self.data, **update})
+                self.assertEqual(response.status_code, 422)
         self.generate.assert_not_called()
 
-    def test_real_sdk_serializes_structured_review_with_mocked_http(self):
+    def test_real_sdk_uses_structured_review_with_http_mock(self):
         self.gemini.side_effect = self.real_gemini_client
+        result = feedback(
+            assessment(1, "supported", "The code returns 429.", "file:api/routes.py"),
+            assessment(2, "unclear", "The coverage location needs review."),
+        )
         reply = httpx.Response(200, json={
-            "candidates": [{"content": {"role": "model", "parts": [{"text": json.dumps(FEEDBACK)}]}}],
+            "candidates": [{"content": {"role": "model", "parts": [{"text": json.dumps(result)}]}}],
         })
         with patch.object(httpx.HTTPTransport, "handle_request", return_value=reply) as transport:
-            self.assertEqual(self.verify(submission())["ai_feedback"]["criteria"], FEEDBACK["criteria"])
+            self.assertEqual(self.verify()["status"], "needs_review")
         transport.assert_called_once()
-        outbound = transport.call_args.args[0]
-        self.assertTrue(outbound.url.path.endswith("/models/mock-model:generateContent"))
-        config = json.loads(outbound.content)["generationConfig"]
+        config = json.loads(transport.call_args.args[0].content)["generationConfig"]
         self.assertEqual(config["responseMimeType"], "application/json")
         self.assertIn("criteria", config["responseSchema"]["properties"])
 
     def test_openapi_example_and_response_contract(self):
         operation = self.client.get("/openapi.json").json()["paths"]["/verify-skill"]["post"]
-        example = operation["requestBody"]["content"]["application/json"]["examples"]["synthetic_ci"]["value"]
-        result = self.verify(example)
-        self.assertEqual(set(result), {"task_id", "skill", "repository", "status", "checks_passed",
-                                       "total_checks", "check_results", "ai_feedback", "review_message", "evidence_urls"})
+        example = operation["requestBody"]["content"]["application/json"]["examples"]["synthetic_task"]["value"]
+        self.assertEqual(example, verification_example)
+        self.respond(assessment(1, "unclear", "Need more evidence."), assessment(2, "unclear", "Need more evidence."))
+        self.assertEqual(set(self.verify()), {"task_id", "skill", "repository", "status", "checks_passed",
+                                            "total_checks", "check_results", "ai_feedback", "review_message",
+                                            "evidence_urls"})

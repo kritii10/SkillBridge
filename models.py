@@ -95,7 +95,7 @@ class CommitComparison(BaseModel):
     head_sha: CommitSHA
     status: Literal["ahead", "behind", "diverged", "identical"]
     ahead_by: int = Field(ge=0, strict=True)
-    workflow_files_complete: bool = Field(default=False, strict=True)
+    files_complete: bool = Field(default=False, strict=True)
 
 
 class VerificationRequest(BaseModel):
@@ -109,7 +109,7 @@ class VerificationRequest(BaseModel):
     comparison: CommitComparison | None = None
     acceptance_criteria: list[Criterion] = Field(min_length=1, max_length=15)
     changed_files: list[ChangedFile] = Field(max_length=60)
-    workflow_runs: list[WorkflowRun] = Field(max_length=100)
+    workflow_runs: list[WorkflowRun] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
     def validate_comparison(self):
@@ -133,6 +133,7 @@ class CriterionReview(BaseModel):
     status: Literal["supported", "unmet", "unclear"]
     explanation: NonBlankText
     evidence: list[NonBlankText]
+    execution_claim: Literal["none", "passed", "failed"]
 
 
 class ReviewFeedback(BaseModel):

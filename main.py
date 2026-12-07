@@ -30,7 +30,7 @@ def health():
 def verify_skill_endpoint(
     payload: Annotated[
         VerificationRequest,
-        Body(openapi_examples={"synthetic_ci": {"summary": "Synthetic GitHub CI evidence", "value": verification_example}}),
+        Body(openapi_examples={"synthetic_task": {"summary": "Synthetic coding task evidence", "value": verification_example}}),
     ],
 ):
     return verify_skill(payload)

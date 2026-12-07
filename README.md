@@ -282,208 +282,51 @@ Swagger UI at `http://127.0.0.1:8000/docs` also includes the sample request. The
 
 ## Proof-of-Skill Verification
 
-`POST /verify-skill` evaluates one assigned GitHub Actions CI/CD task. It consumes GitHub evidence collected by the caller. FastAPI validates the request, Python evaluates the CI evidence, and a separate Gemini SDK call reviews the task criteria. The existing three-agent learning planner stays on `/analyze-gap`.
+`POST /verify-skill` reviews a submitted GitHub-backed coding task against the acceptance criteria recorded in Notion. The same reviewer handles any skill label. It uses your configured Gemini model for one structured review when the commit comparison matches and citable evidence is available.
 
-### Synthetic example request
+### Run a review
 
-The example uses a fictional repository, commit range, and Actions run. It is also the sample in Swagger and in [data/sample_verification_request.json](data/sample_verification_request.json).
+Fill in **Repository**, **Baseline Commit SHA**, **Submitted Commit SHA**, and **Acceptance Criteria** on the Notion task. Put one criterion per line. In **SkillBridge Proof of Skill**, select that page in **Select Notion assignment** and run the manual trigger. The **include_actions_evidence** field controls whether the workflow fetches GitHub Actions runs. Turn it off for a source-only review.
 
-```json
-{
-  "task_id": "ci-task-01",
-  "task_title": "Set up CI for the API",
-  "task_description": "Add a workflow that runs the API unit tests on push or pull request.",
-  "skill": "CI/CD",
-  "repository": "octo-demo/task-api",
-  "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "head_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "comparison": {
-    "repository": "octo-demo/task-api",
-    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "merge_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "status": "ahead",
-    "ahead_by": 2,
-    "workflow_files_complete": true
-  },
-  "acceptance_criteria": ["Run the API unit tests on push or pull request."],
-  "changed_files": [
-    {
-      "filename": ".github/workflows/ci.yml",
-      "status": "added",
-      "content": "name: CI\non: [push, pull_request]\njobs:\n  tests:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: python -m unittest discover\n"
-    }
-  ],
-  "workflow_runs": [
-    {
-      "id": 42,
-      "repository": "octo-demo/task-api",
-      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "path": ".github/workflows/ci.yml@main",
-      "event": "push",
-      "status": "completed",
-      "conclusion": "success"
-    }
-  ]
-}
-```
+The workflow collects up to 24 relevant changed text files, prioritizing task-related paths. It keeps patches and requests full text at the exact submitted SHA where available. GitHub run records are additional evidence. A coding task can be verified with `workflow_runs: []`. n8n re-reads the original Notion page and checks the task ID, repository, and both SHAs before writing the result. [GitHub compare API](https://docs.github.com/en/rest/commits/commits#compare-two-commits) · [GitHub contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content) · [GitHub workflow runs API](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository)
 
-### Request fields
+### Request and response
+
+The [synthetic RouteWise rate-limiter request](data/sample_verification_request.json) is also available in Swagger. It contains two implementation criteria and no CI run evidence.
 
 | Field | Format |
 |---|---|
-| `task_id` | Required nonblank string. Retain the Notion task's existing ID. |
-| `task_title`, `task_description` | Optional nonblank strings or `null`. Send the assigned task's title and description when available. |
-| `skill`, `repository` | Required nonblank skill string and an `owner/repo` identifier. |
-| `base_commit`, `head_commit` | Required distinct 40-character hexadecimal SHAs. |
-| `comparison` | Optional object or `null`. Required for a verified outcome. Contains `repository`, three 40-character SHAs (`base_sha`, `merge_base_sha`, `head_sha`), GitHub's `status` (`ahead`, `behind`, `diverged`, or `identical`), integer `ahead_by`, and optional boolean `workflow_files_complete` (default `false`). |
-| `acceptance_criteria` | Required array of 1–15 nonblank strings. Send the original criteria in order. |
-| `changed_files` | Required array of up to 60 distinct file paths. Each object requires `filename`. Optional `status` defaults to `modified`. Optional `content` and `patch` are strings or `null`, each limited to 50,000 characters. Use full text from the submitted revision for `content`. |
-| `workflow_runs` | Required array of up to 100 records. Each has a unique positive integer `id`, `repository` as `owner/repo`, a 40-character `head_sha`, strings `path`, `event`, and `status`, and a string or `null` `conclusion`. Use an empty array when no run has been collected. |
+| `task_id`, `skill`, `repository` | Required strings. Use the original Task ID and a GitHub `owner/repo` identifier. |
+| `task_title`, `task_description` | Optional strings or `null`. |
+| `base_commit`, `head_commit` | Two distinct 40-character hexadecimal SHAs. |
+| `comparison` | GitHub comparison summary. Include `repository`, `base_sha`, `merge_base_sha`, `head_sha`, `status`, `ahead_by`, and optionally `files_complete`. A missing or mismatched comparison produces `needs_review`. |
+| `acceptance_criteria` | Required ordered array of 1–15 nonblank strings. |
+| `changed_files` | Required array of up to 60 distinct paths. Each record has `filename` and can include `status`, full `content`, and GitHub `patch`. Content and patch are each limited to 50,000 characters. |
+| `workflow_runs` | Optional array, default `[]`. Each record has a unique positive integer `id`, `repository`, `head_sha`, `path`, `event`, `status`, and a string or null `conclusion`. Only runs for the submitted repository and SHA are sent to the reviewer. |
 
-FastAPI returns HTTP 422 for structurally invalid requests. Missing or mismatched comparison metadata is a valid request with insufficient evidence.
+The response retains `task_id`, `skill`, `repository`, `status`, `checks_passed`, `total_checks`, `check_results`, `ai_feedback`, `review_message`, and `evidence_urls`. Each criterion produces one `check_results` entry. Gemini gives each criterion a status, explanation, evidence IDs, and an execution-claim field. Python validates that Gemini reviewed every criterion exactly once and cited supplied evidence for each supported or unmet claim.
 
-### Synthetic example response
+| Final status | Meaning |
+|---|---|
+| `verified` | Every criterion is supported. |
+| `not_verified` | At least one criterion is unmet and cites supplied evidence. |
+| `needs_review` | Evidence or review is missing, malformed, or inconclusive, and there is no validated unmet criterion. |
 
-The example below was reproduced locally using the fixture above and a mocked Gemini review.
+A test file can show what a test checks. Claiming that a test passed requires matching execution evidence. A workflow-level GitHub run reports the workflow's outcome. Proving a named test or job passed requires evidence at that level. The backend interprets evidence as data and never runs repository code. Provider errors and invalid citations return `needs_review` with a `review_message`. Structurally invalid API requests return HTTP 422.
 
-```json
-{
-  "task_id": "ci-task-01",
-  "skill": "CI/CD",
-  "repository": "octo-demo/task-api",
-  "status": "verified",
-  "checks_passed": 5,
-  "total_checks": 5,
-  "check_results": [
-    {
-      "check": "workflow_file",
-      "status": "passed",
-      "detail": "The matching comparison lists a changed workflow file at the submitted revision."
-    },
-    {
-      "check": "push_or_pull_request",
-      "status": "passed",
-      "detail": "A workflow declares push or pull_request."
-    },
-    {
-      "check": "automated_tests",
-      "status": "passed",
-      "detail": "A workflow with the required trigger has a recognized test command."
-    },
-    {
-      "check": "successful_run",
-      "status": "passed",
-      "detail": "The workflow that configures tests succeeded for the submitted commit."
-    },
-    {
-      "check": "acceptance_criteria",
-      "status": "passed",
-      "detail": "Every acceptance criterion has a supported assessment with supplied evidence."
-    }
-  ],
-  "ai_feedback": {
-    "summary": "The supplied workflow configures API unit tests on push and pull request.",
-    "criteria": [
-      {
-        "criterion_number": 1,
-        "status": "supported",
-        "explanation": "The YAML declares both events and runs unittest. Run 42 succeeded for the submitted commit.",
-        "evidence": [
-          "file:.github/workflows/ci.yml",
-          "check:automated_tests",
-          "run:42"
-        ]
-      }
-    ],
-    "potential_problems": [],
-    "suggestions": [
-      "Collect job-level results if proof of a specific test step is required."
-    ],
-    "overall_assessment": "The supplied evidence supports the assigned CI task.",
-    "requirements_satisfied": [
-      "The YAML declares both events and runs unittest. Run 42 succeeded for the submitted commit."
-    ],
-    "missing_requirements": []
-  },
-  "review_message": null,
-  "evidence_urls": [
-    "https://github.com/octo-demo/task-api/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "https://github.com/octo-demo/task-api/blob/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/.github/workflows/ci.yml",
-    "https://github.com/octo-demo/task-api/actions/runs/42"
-  ]
-}
-```
+n8n writes **Verification Status**, **Verification Feedback**, **Evidence URL**, **Checks Passed**, and **Total Checks** to the original Notion page.
 
-### How verification works
-
-1. **Workflow file and commit range.** Match the supplied comparison to the task's repo, baseline, and head. Require the baseline to equal the merge base and the head to be ahead by at least one commit. Then check for a changed `.yml` or `.yaml` file under `.github/workflows/`. A complete comparison that shows no such file fails the check. If the range or file coverage is uncertain, the check stays unknown. A comparison URL is emitted only when the range matches.
-2. **Triggers and automated tests.** Parse the workflow YAML and look for `push` or `pull_request`, then a recognizable test command such as `pytest` or `python -m unittest` in that workflow. A complete addition patch can supply a new workflow's text. A partial modified patch generally needs the full file at the head SHA. Conditional, indirect, and reusable test configurations may require review. README prose and commit messages do not establish implementation.
-3. **Run evidence.** Match GitHub's run record by repository, workflow path, event, and exact head SHA. A completed success for the workflow that configures tests passes the run check. A matching terminal failure such as `failure` or `timed_out` fails it when there is no matching success or unresolved attempt. Pending, unrelated, or absent runs are inconclusive. The run record establishes workflow-level success. A specific job or step outcome requires job-level evidence.
-4. **Acceptance criteria.** Send the assigned description, numbered criteria, file list, limited code and patch excerpts, objective results, and applicable Actions records to Gemini. Gemini returns one assessment per criterion with an explanation and evidence IDs. Python checks coverage and citations, rejecting unsupported references and citations to failed checks used as positive proof. An unresolved criterion stays unknown unless an objective failure confirms an unmet condition. The review also reports implementation problems and suggestions.
-5. **Return the decision.** All five checks must pass for `verified`. A conclusive mandatory failure yields `not_verified`. Incomplete evidence or an unavailable or invalid Gemini review yields `needs_review` when no mandatory check has failed. The response keeps the objective checks and includes a safe `review_message` with `ai_feedback: null` when Gemini is unavailable. The direct call makes one attempt. Other skills return `needs_review` without asking Gemini to verify them.
-
-Python treats the caller's GitHub evidence as its input and checks its internal consistency. It makes no GitHub or Notion requests and executes no repository code. Free-text criteria use an evidence-backed Gemini assessment. The verifier checks the completeness and references of that assessment.
-
-### Run locally
+### Local verification
 
 ```bash
-python3 -m pip install -r requirements.txt
-CREWAI_DISABLE_TELEMETRY=true CREWAI_TRACING_ENABLED=false python3 -m unittest test_crew
 python3 -m unittest discover -s tests -v
 python3 -m uvicorn main:app --reload
 ```
 
-In another terminal:
+The test suite mocks Gemini. To review the synthetic evidence with your configured live model, send the example from a second terminal. This uses Gemini quota.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/verify-skill \
   -H 'Content-Type: application/json' \
   --data-binary @data/sample_verification_request.json | python3 -m json.tool
 ```
-
-The tests mock Gemini, including an SDK HTTP-transport test. The example POST uses live Gemini if your existing local configuration is valid, even though the GitHub evidence is synthetic. For a quota-free demo, run `python3 -m unittest discover -s tests -p 'test_skill_verifier.py' -v`. In Swagger at `http://127.0.0.1:8000/docs`, expand **POST /verify-skill** and select the synthetic example.
-
-### Manual n8n setup
-
-Use a manual run with one existing Notion task page first. Create these nodes yourself in the order below.
-
-| Node | Settings and data mapping |
-|---|---|
-| **1. Manual Trigger** | Start a one-task verification on demand. |
-| **2. Edit Fields — Select assignment** | Set `notion_page_id` to the existing Notion task page ID. |
-| **3. Notion — Read assignment** | **Database Page → Get** by page ID. Read **Task ID**, **Name**, **Description**, **Skill**, **Repository**, **Baseline Commit SHA**, **Submitted Commit SHA**, and **Acceptance Criteria**. Keep the original Notion page ID separately. |
-| **4. Code — Normalize assignment** | Map the fields to `task_id`, `task_title`, `task_description`, `skill`, `repository`, `base_commit`, `head_commit`, and `acceptance_criteria`. Split the criteria on line breaks, trim, and remove blank lines. Split `owner/repo` for the GitHub requests. Stop if required task data is missing. |
-| **5. HTTP Request — Compare commits** | `GET https://api.github.com/repos/{owner}/{repo}/compare/{base}...{head}` with `Accept: application/vnd.github+json`. Map the repository from the successful request path, `base_commit.sha` to `comparison.base_sha`, `merge_base_commit.sha` to `comparison.merge_base_sha`, and the final `commits[].sha` in the full comparison to `comparison.head_sha`. Copy `status` and `ahead_by`. Keep `files[].filename`, `status`, and `patch`. If there is no successful comparison, leave `comparison` null. |
-| **6. Code — Select evidence files** | Keep all changed workflow records and relevant test or project files within the 60-file limit. Preserve removed workflow paths with status `removed`. Set `workflow_files_complete` only when the comparison file list is complete and all workflow entries were retained. GitHub returns changed files on the first comparison page, capped at 300. If the list hits that cap or coverage is uncertain, use `false`. Use the last commit page for the final SHA when paginating commits. |
-| **7. IF → Split Out → HTTP Request — Read files at head** | If there are files to fetch, split nonremoved relevant files into items. For each path use `GET https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={head}`. Keep the path, change status, and patch. With `Accept: application/vnd.github.raw+json`, store the raw text as `content`. With JSON, decode base64 `content`. If a file fetch fails, leave `content` absent and retain the available patch. Bypass the fetch branch when there are no eligible files. |
-| **8. Code — Collect file evidence** | Recombine the file responses by repository-relative path with the original file records, including removed files. Output one task item with one `changed_files` array. Connect the bypass from step 7 to step 9 with the original file list. |
-| **9. HTTP Request — Read Actions runs** | `GET https://api.github.com/repos/{owner}/{repo}/actions/runs?head_sha={head}`. Read `workflow_runs[]`, follow pagination when needed, and keep matching workflow paths. Map `repository.full_name` to `repository`. Copy `id`, `head_sha`, `path`, `event`, `status`, and `conclusion` from each run record. Preserve the record's own SHA. Use `[]` if no runs were returned. |
-| **10. Code — Build verification request** | Assemble the task fields from step 4, comparison from step 5, files from steps 6–8, and runs from step 9 into one JSON item. Keep `notion_page_id` in workflow context. |
-| **11. HTTP Request — Verify skill** | Set **POST**, URL `http://127.0.0.1:8000/verify-skill` for local n8n, **Send Body → JSON → Using JSON**, and use the item as the JSON body. Treat HTTP 422 as a mapping error. For HTTP 200 read the response's `status`, `check_results`, and review fields. |
-| **12. Notion — Re-read task → IF — Confirm submission** | Read the original page ID again. Continue only if its **Task ID** matches the response and its **Submitted Commit SHA** still matches the request. This prevents writing an old result after a new submission. |
-| **13. Notion — Update task** | **Database Page → Update** the original page ID with the result mapping below. |
-
-[GitHub comparison](https://docs.github.com/en/rest/commits/commits#compare-two-commits) · [GitHub file contents](https://docs.github.com/en/rest/repos/contents#get-repository-content) · [GitHub Actions runs](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository) · [n8n HTTP Request](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.httprequest/) · [n8n Notion](https://docs.n8n.io/integrations/builtin/app-nodes/n8n-nodes-base.notion/)
-
-### Notion result mapping
-
-| Notion property | Type | Value from FastAPI |
-|---|---|---|
-| **Verification Status** | Select | `status` with options `verified`, `needs_review`, and `not_verified`. |
-| **Verification Feedback** | Text | Combine the lines from `check_results`, the Gemini summary and unresolved criteria when present, and `review_message` when present. |
-| **Evidence URL** | URL | Choose a matching Actions run URL from `evidence_urls` when present, otherwise the comparison or workflow link. Put additional URLs in the feedback. |
-| **Checks Passed** | Number | `checks_passed`. |
-| **Total Checks** | Number | `total_checks`. |
-
-Test a successful submission, a pending or unrelated run, and an invalid request before automating the trigger. Confirm the result updates the original task, and a changed submitted SHA prevents the old result from writing.
-
-### Interview questions and answers
-
-- **What is the end-to-end flow?** GitHub supplies comparison, file contents, and run evidence. n8n reads the assigned task from Notion and assembles one request. FastAPI validates it, Python evaluates objective evidence, and Gemini reviews the original criteria. n8n writes the decision to the same Notion task.
-- **Why two SHAs?** The base freezes the task's starting state and the head freezes the submission. A range can include several commits. Using the exact head for file contents and CI run matching avoids accidentally reviewing a newer branch version.
-- **Why three GitHub API calls?** The compare call gives the changed paths and range. The contents call gives full text when a patch is partial. The runs call gives execution results. Each answers a different question.
-- **Why parse YAML and check a run as separate steps?** YAML shows how CI is configured. The Actions result shows what happened for that commit. The verifier matches both to the same workflow.
-- **Why involve Gemini?** Python handles reproducible checks. Gemini interprets the task's free-text criteria and explains which evidence supports them. Python validates the review schema and citations and prevents a positive review from overriding an objective failure.
-- **How does it handle failures?** Pydantic returns HTTP 422 for malformed requests. Missing or ambiguous evidence yields `needs_review`. A confirmed mandatory failure yields `not_verified`. A Gemini error leaves the objective results intact and returns a review message.
